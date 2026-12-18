@@ -1,5 +1,5 @@
 /* DIWÂN – ديوان · Service worker : l'application et ses bibliothèques restent disponibles hors ligne */
-const CACHE = 'diwan-v1';
+const CACHE = 'diwan-v2';
 const CDN = /^https:\/\/(fonts\.googleapis\.com|fonts\.gstatic\.com|www\.gstatic\.com\/firebasejs|cdnjs\.cloudflare\.com)\//;
 self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then(c => c.addAll(['./', './diwan.html', './manifest.webmanifest']).catch(() => {}))); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())); });

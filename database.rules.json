@@ -1,0 +1,21 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "diwan_owner": {
+      ".read": "auth != null",
+      ".write": "auth != null && !data.exists() && newData.val() === auth.uid"
+    },
+    "diwan": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid && root.child('diwan_owner').val() === auth.uid",
+        ".write": "auth != null && auth.uid === $uid && root.child('diwan_owner').val() === auth.uid",
+        "$store": {
+          ".indexOn": [
+            "u"
+          ]
+        }
+      }
+    }
+  }
+}
