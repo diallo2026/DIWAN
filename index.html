@@ -196,6 +196,11 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
 .auth-wrap { min-height: 100vh; display: grid; place-items: center; padding: 1.5rem; background: radial-gradient(ellipse at top, #173f30, var(--green-900)); }
 .auth { width: min(460px, 100%); background: var(--paper); color: var(--ink); border-radius: 14px; padding: 1.8rem; border: 1px solid var(--gold-500); outline: 1px solid rgba(220, 197, 142, .5); outline-offset: 5px; box-shadow: 0 20px 60px rgba(0, 0, 0, .35); }
 :root[data-theme="dark"] .auth { background: #13261e; color: var(--text); }
+.build-tag { text-align: center; font-size: .72rem; margin: .6rem 0 0; opacity: .75; }
+.form-err { color: #a3302a; font-weight: 600; margin: .5rem 0 0; }
+.form-err:empty, .form-step:empty { display: none; }
+.form-step { color: var(--ink-2); margin: .5rem 0 0; }
+:root[data-theme="dark"] .form-err { color: #f0a097; }
 .auth .ar-title { font-family: var(--font-poem); font-size: 2.8rem; color: var(--gold-600); text-align: center; line-height: 1.1; }
 .auth .fr-title { text-align: center; font-family: var(--font-fr); letter-spacing: .35em; font-size: .85rem; color: var(--ink-2); margin-bottom: 1rem; }
 
@@ -2141,9 +2146,19 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
   const SYNCED = new Set(['settings', 'poems', 'collections', 'attempts', 'memo', 'memoPoems', 'exercises', 'books', 'notes', 'lessons', 'chats', 'daily']);
   const LS = {
     get(k, d) { try { const v = localStorage.getItem('diwan.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
-    set(k, v) { try { localStorage.setItem('diwan.' + k, JSON.stringify(v)); } catch (e) { /* stockage plein */ } },
+    set(k, v) { try { localStorage.setItem('diwan.' + k, JSON.stringify(v)); return true; } catch (e) { LS.lastError = e; return false; } },
     del(k) { try { localStorage.removeItem('diwan.' + k); } catch (e) { /* */ } }
   };
+  /* Le navigateur peut refuser d'enregistrer (stockage du site plein ou bloqué) : on le vérifie avant toute création */
+  function storageUsage() {
+    let total = 0, others = 0;
+    try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); const n = (k.length + (localStorage.getItem(k) || '').length) * 2; total += n; if (!k.startsWith('diwan.')) others += n; } } catch (e) { /* */ }
+    return { total, others };
+  }
+  const storageError = e => Object.assign(new Error('storage'), { code: 'diwan/storage', reason: (e && e.name) || 'Error', usage: storageUsage() });
+  function storageCheck() {
+    try { localStorage.setItem('diwan.__probe', '1'); localStorage.removeItem('diwan.__probe'); } catch (e) { throw storageError(e); }
+  }
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const now = () => Date.now();
   const listeners = new Set();
@@ -2297,20 +2312,49 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
     appId: '1:682715604985:web:c2ede66bd0b3c1f984bf28'
   };
   let fbLoading = null, fbApp = null;
-  function loadScript(src) {
-    return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.async = true; s.onload = res; s.onerror = () => rej(new Error('load ' + src)); document.head.appendChild(s); });
+  /* Délai maximal d'une opération réseau : au-delà, une erreur claire est affichée au lieu d'une attente sans fin */
+  const netTimeout = () => root.DIWAN_TEST_TIMEOUT || 30000;
+  function withTimeout(promise, step) {
+    let t;
+    return Promise.race([promise, new Promise((_, rej) => { t = setTimeout(() => rej(Object.assign(new Error('timeout ' + step), { code: 'diwan/timeout', step })), netTimeout()); })]).finally(() => clearTimeout(t));
   }
-  async function firebaseReady() {
+  function loadScript(src) {
+    return new Promise((res, rej) => {
+      const s = document.createElement('script'); s.src = src; s.async = true;
+      const t = setTimeout(() => rej(new Error('load ' + src)), netTimeout());
+      s.onload = () => { clearTimeout(t); res(); }; s.onerror = () => { clearTimeout(t); rej(new Error('load ' + src)); };
+      document.head.appendChild(s);
+    });
+  }
+  /* Firebase exige au moins 6 caractères. DIWÂN accepte 4 caractères : un mot de passe plus court que 6
+     est complété par un préfixe fixe, appliqué de la même façon à la création, à la connexion et au changement. */
+  const CLOUD_MIN = 6;
+  const cloudPw = p => { p = String(p); return p.length >= CLOUD_MIN ? p : 'diwan:' + p; };
+  const badCred = e => e && ['auth/wrong-password', 'auth/invalid-credential', 'auth/invalid-login-credentials', 'auth/user-not-found'].includes(e.code);
+  const sdkOk = () => !!(root.firebase && typeof root.firebase.initializeApp === 'function' && typeof root.firebase.auth === 'function' && typeof root.firebase.database === 'function');
+  async function loadSdk(bust) {
+    const base = 'https://www.gstatic.com/firebasejs/' + FB_VERSION + '/', q = bust ? '?r=' + Date.now() : '';
+    if (bust) { try { delete root.firebase; } catch (e) { root.firebase = undefined; } }
+    if (!root.firebase || typeof root.firebase.initializeApp !== 'function') await loadScript(base + 'firebase-app-compat.js' + q);
+    if (!root.firebase) return;
+    if (typeof root.firebase.auth !== 'function') await loadScript(base + 'firebase-auth-compat.js' + q);
+    if (typeof root.firebase.database !== 'function') await loadScript(base + 'firebase-database-compat.js' + q);
+  }
+  /* Un fichier Firebase abîmé gardé hors ligne est retiré, puis rechargé une fois depuis Internet */
+  async function purgeSdkCache() {
+    try { for (const k of await caches.keys()) { const c = await caches.open(k); for (const r of await c.keys()) if (r.url.includes('/firebasejs/')) await c.delete(r); } } catch (e) { /* */ }
+  }
+  async function firebaseReady(config) {
     const setup = LS.get('setup', null);
-    if (!setup || setup.mode !== 'cloud' || !setup.firebase) return null;
+    const cfg = config || (setup && setup.mode === 'cloud' ? setup.firebase : null);
+    if (!cfg) return null;
     if (fbApp) return fbApp;
     if (!fbLoading) {
       fbLoading = (async () => {
-        const base = 'https://www.gstatic.com/firebasejs/' + FB_VERSION + '/';
-        if (!root.firebase) await loadScript(base + 'firebase-app-compat.js');
-        await loadScript(base + 'firebase-auth-compat.js');
-        await loadScript(base + 'firebase-database-compat.js');
-        fbApp = root.firebase.apps.length ? root.firebase.app() : root.firebase.initializeApp(setup.firebase);
+        await loadSdk(false);
+        if (!sdkOk()) { await purgeSdkCache(); await loadSdk(true); }
+        if (!sdkOk()) throw Object.assign(new Error('sdk'), { code: 'diwan/sdk' });
+        fbApp = root.firebase.apps.length ? root.firebase.app() : root.firebase.initializeApp(cfg);
         try { await root.firebase.auth().setPersistence(root.firebase.auth.Auth.Persistence.LOCAL); } catch (e) { /* */ }
         return fbApp;
       })().catch(e => { fbLoading = null; throw e; });
@@ -2327,39 +2371,58 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
     _unlock() { sessionStorage.setItem('diwan.unlocked', '1'); LS.set('lastActive', now()); emit('unlock'); },
     user() { try { return root.firebase && root.firebase.auth && root.firebase.auth().currentUser; } catch (e) { return null; } },
     async createLocal(password) {
+      storageCheck();
       const verifier = await makeVerifier(password);
-      LS.set('setup', { mode: 'local', verifier, createdAt: now() });
+      if (!LS.set('setup', { mode: 'local', verifier, createdAt: now() })) throw storageError(LS.lastError);
       Auth._unlock();
     },
-    async createCloud(config, email, password, existing) {
+    async createCloud(config, email, password, existing, onStep) {
+      const step = s => { try { onStep && onStep(s); } catch (e) { /* */ } };
+      storageCheck();
       const previous = LS.get('setup', null);
-      LS.set('setup', { mode: 'cloud', firebase: config, email, createdAt: now() });
+      if (!LS.set('setup', { mode: 'cloud', firebase: config, email, createdAt: now() })) throw storageError(LS.lastError);
       try {
-        await firebaseReady();
+        step('sdk');
+        await firebaseReady(config);
         const auth = root.firebase.auth();
+        const pw = cloudPw(password);
         let cred;
-        if (existing) cred = await auth.signInWithEmailAndPassword(email, password);
-        else cred = await auth.createUserWithEmailAndPassword(email, password);
+        if (existing) {
+          step('signin');
+          try { cred = await withTimeout(auth.signInWithEmailAndPassword(email, pw), 'signin'); }
+          catch (e) { if (badCred(e)) throw Object.assign(new Error('signin'), { code: 'diwan/signin-failed' }); throw e; }
+        } else {
+          step('account');
+          try { cred = await withTimeout(auth.createUserWithEmailAndPassword(email, pw), 'account'); }
+          catch (e) {
+            if (!e || e.code !== 'auth/email-already-in-use') throw e;
+            // le compte existe déjà (tentative précédente) : connexion avec le même mot de passe
+            step('signin');
+            try { cred = await withTimeout(auth.signInWithEmailAndPassword(email, pw), 'signin'); }
+            catch (x) { if (badCred(x)) throw Object.assign(new Error('exists'), { code: 'diwan/exists-other-pw' }); throw x; }
+          }
+        }
         const u = cred.user;
         // verrou propriétaire : écrit une seule fois
+        step('owner');
         const ownerRef = root.firebase.database().ref('diwan_owner');
-        const snap = await ownerRef.once('value');
-        if (!snap.exists()) await ownerRef.set(u.uid);
+        const snap = await withTimeout(ownerRef.once('value'), 'owner');
+        if (!snap.exists()) await withTimeout(ownerRef.set(u.uid), 'owner');
         else if (snap.val() !== u.uid) { await auth.signOut(); throw Object.assign(new Error('owner'), { code: 'diwan/owner' }); }
         const setup = LS.get('setup', {});
         setup.verifier = await makeVerifier(password); setup.uid = u.uid;
-        LS.set('setup', setup);
+        if (!LS.set('setup', setup)) throw storageError(LS.lastError);
         Auth._unlock();
         Sync.start();
         return u;
       } catch (e) { if (previous) LS.set('setup', previous); else LS.del('setup'); try { if (root.firebase && root.firebase.apps.length) await root.firebase.app().delete(); } catch (x) { /* */ } fbApp = null; fbLoading = null; throw e; }
     },
     /* Passage d'une installation locale au cloud : toutes les données locales partent vers Firebase */
-    async migrateToCloud(email, password, existing) {
+    async migrateToCloud(email, password, existing, onStep) {
       const setup = LS.get('setup', null);
       if (!setup || setup.mode !== 'local') throw new Error('notlocal');
       if (!(await checkVerifier(password, setup.verifier))) throw Object.assign(new Error('bad'), { code: 'diwan/bad-password' });
-      await Auth.createCloud(DEFAULT_FIREBASE, email, password, existing);
+      await Auth.createCloud(DEFAULT_FIREBASE, email, password, existing, onStep);
       let n = 0;
       for (const store of SYNCED) for (const r of await DB.all(store, true)) { await DB._enqueue(store, r.id); n++; }
       await Sync.run();
@@ -2376,7 +2439,7 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
       if (navigator.onLine) {
         try {
           await firebaseReady();
-          const cred = await root.firebase.auth().signInWithEmailAndPassword(setup.email, password);
+          const cred = await withTimeout(root.firebase.auth().signInWithEmailAndPassword(setup.email, cloudPw(password)), 'signin');
           setup.verifier = await makeVerifier(password); setup.uid = cred.user.uid; LS.set('setup', setup);
           Auth._unlock(); Sync.start();
           return { offline: false };
@@ -2395,10 +2458,10 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
         await firebaseReady();
         const auth = root.firebase.auth();
         let u = auth.currentUser;
-        if (!u) u = (await auth.signInWithEmailAndPassword(setup.email, current)).user;
-        const cred = root.firebase.auth.EmailAuthProvider.credential(setup.email, current);
-        await u.reauthenticateWithCredential(cred);
-        await u.updatePassword(next);
+        if (!u) u = (await withTimeout(auth.signInWithEmailAndPassword(setup.email, cloudPw(current)), 'signin')).user;
+        const cred = root.firebase.auth.EmailAuthProvider.credential(setup.email, cloudPw(current));
+        await withTimeout(u.reauthenticateWithCredential(cred), 'signin');
+        await withTimeout(u.updatePassword(cloudPw(next)), 'account');
       }
       setup.verifier = await makeVerifier(next); LS.set('setup', setup);
     },
@@ -2417,7 +2480,7 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
     async signInForSync(password) {
       const setup = LS.get('setup', null);
       await firebaseReady();
-      const cred = await root.firebase.auth().signInWithEmailAndPassword(setup.email, password);
+      const cred = await withTimeout(root.firebase.auth().signInWithEmailAndPassword(setup.email, cloudPw(password)), 'signin');
       Sync.start(); return cred.user;
     }
   };
@@ -2832,43 +2895,55 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
   }
 
   /* ------------------------------------------------------------------ Écrans d'authentification */
+  const PW_MIN = 4;
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const STEP_TEXT = {
+    sdk: ['جارٍ تحميل Firebase…', 'Chargement de Firebase…'],
+    account: ['جارٍ إنشاء الحساب…', 'Création du compte…'],
+    signin: ['جارٍ الدخول إلى الحساب…', 'Connexion au compte…'],
+    owner: ['جارٍ حجز المساحة الشخصية…', 'Réservation de votre espace…']
+  };
+  const stepText = s => STEP_TEXT[s] ? L(STEP_TEXT[s][0], STEP_TEXT[s][1]) : '';
   function authScreen(app) {
     const setup = Auth.setup();
     const shell = inner => `<div class="auth-wrap"><div class="auth"><div class="ar-title">ديوان</div><div class="fr-title">DIWÂN · ${L('أكاديمية الشعر العربي', 'ACADÉMIE DE POÉSIE ARABE')}</div><div class="orn"><span>✦ ✦ ✦</span></div>${inner}
-      <div class="row" style="justify-content:center;margin-top:1rem"><button class="icon-btn" data-lang>${S.lang === 'ar' ? 'Français' : 'العربية'}</button></div></div></div>`;
+      <div class="row" style="justify-content:center;margin-top:1rem"><button class="icon-btn" data-lang>${S.lang === 'ar' ? 'Français' : 'العربية'}</button></div><p class="muted build-tag" dir="ltr">version 18/12/2026 07:59</p></div></div>`;
     if (!Auth.isConfigured()) {
       app.innerHTML = shell(`<h2 style="text-align:center">${L('تهيئة الحساب الشخصي', 'Initialisation de votre espace')}</h2>
         <p class="muted">${L('هذا التطبيق لمالك واحد. اختر طريقة الحفظ:', 'Cette application n\'a qu\'un propriétaire. Choisissez le mode de stockage :')}</p>
         <div class="tabs"><button class="on" data-mode="cloud">${L('سحابي (Firebase)', 'Cloud (Firebase)')}</button><button data-mode="local">${L('محلي فقط', 'Local uniquement')}</button></div>
-        <form id="setupForm">
+        <form id="setupForm" novalidate>
           <div data-cloud>
             <details class="field"><summary class="muted">${L('مشروع Firebase: ', 'Projet Firebase : ')}<b dir="ltr">${esc(window.DiwanStore.DEFAULT_FIREBASE.projectId)}</b> ${L('(معدّ مسبقاً)', '(préconfiguré)')}</summary><textarea name="cfg" dir="ltr" rows="6">${esc(JSON.stringify(window.DiwanStore.DEFAULT_FIREBASE, null, 2))}</textarea></details>
             <div class="field"><label>${L('البريد الإلكتروني', 'Adresse e-mail')}</label><input name="email" type="email" dir="ltr" autocomplete="username"></div>
             <label class="row" style="color:var(--text)"><input type="checkbox" name="existing" style="width:auto"> ${L('لدي حساب مسبق في هذا المشروع', 'J\'ai déjà un compte dans ce projet')}</label>
           </div>
-          <div class="field"><label>${L('كلمة المرور (12 حرفاً على الأقل)', 'Mot de passe (12 caractères minimum)')}</label><input name="pw" type="password" autocomplete="new-password" minlength="12" required></div>
-          <div class="field"><label>${L('تأكيد كلمة المرور', 'Confirmer le mot de passe')}</label><input name="pw2" type="password" autocomplete="new-password" required></div>
+          <div class="field"><label>${L(`كلمة المرور (${PW_MIN} أحرف على الأقل)`, `Mot de passe (${PW_MIN} caractères minimum)`)}</label><input name="pw" type="password" autocomplete="new-password"></div>
+          <div class="field"><label>${L('تأكيد كلمة المرور', 'Confirmer le mot de passe')}</label><input name="pw2" type="password" autocomplete="new-password"></div>
           <div class="note" data-localnote style="display:none">${L('الوضع المحلي: البيانات على هذا الجهاز وحده، ويمكن تصديرها. يمكن الانتقال إلى السحابة لاحقاً بالتصدير ثم الاستيراد.', 'Mode local : les données restent sur cet appareil et s\'exportent à volonté.')}</div>
-          <button class="btn" style="width:100%;justify-content:center;margin-top:.6rem">${L('إنشاء المساحة', 'Créer mon espace')}</button>
-          <p class="muted" id="setupErr" role="alert"></p>
+          <button class="btn" type="submit" style="width:100%;justify-content:center;margin-top:.6rem">${L('إنشاء المساحة', 'Créer mon espace')}</button>
+          <p class="form-step" id="setupStep" aria-live="polite"></p>
+          <p class="form-err" id="setupErr" role="alert"></p>
         </form>`);
       let mode = 'cloud';
       $$('[data-mode]', app).forEach(b => b.onclick = () => { mode = b.dataset.mode; $$('[data-mode]', app).forEach(x => x.classList.toggle('on', x === b)); $('[data-cloud]', app).style.display = mode === 'cloud' ? '' : 'none'; $('[data-localnote]', app).style.display = mode === 'local' ? '' : 'none'; });
       $('#setupForm', app).onsubmit = async e => {
-        e.preventDefault(); const f = e.target; const err = $('#setupErr', app); err.textContent = '';
-        if (f.pw.value.length < 12) { err.textContent = L('كلمة المرور قصيرة.', 'Mot de passe trop court.'); return; }
-        if (f.pw.value !== f.pw2.value) { err.textContent = L('كلمتا المرور غير متطابقتين.', 'Les mots de passe diffèrent.'); return; }
-        const btn = $('button.btn', f); btn.disabled = true;
+        e.preventDefault(); const f = e.target; const err = $('#setupErr', app); const stepEl = $('#setupStep', app); err.textContent = ''; stepEl.textContent = '';
+        const email = f.email.value.trim();
+        if (mode === 'cloud' && !EMAIL_RE.test(email)) { err.textContent = L('أدخل بريداً إلكترونياً صحيحاً.', 'Saisissez une adresse e-mail valide.'); f.email.focus(); return; }
+        if (f.pw.value.length < PW_MIN) { err.textContent = L(`كلمة المرور قصيرة: ${PW_MIN} أحرف على الأقل.`, `Mot de passe trop court : ${PW_MIN} caractères minimum.`); f.pw.focus(); return; }
+        if (f.pw.value !== f.pw2.value) { err.textContent = L('كلمتا المرور غير متطابقتين.', 'Les mots de passe diffèrent.'); f.pw2.focus(); return; }
+        const btn = $('button.btn', f); const label = btn.textContent; btn.disabled = true; btn.textContent = L('جارٍ الإنشاء…', 'Création en cours…');
         try {
           if (mode === 'local') await Auth.createLocal(f.pw.value);
           else if (location.protocol === 'file:') throw Object.assign(new Error('file'), { code: 'auth/operation-not-supported-in-this-environment' });
           else {
             let cfg; try { cfg = parseFirebaseConfig(f.cfg.value); } catch (x) { throw new Error(L('إعدادات Firebase غير صالحة.', 'Configuration Firebase illisible.')); }
             if (!cfg.apiKey || !cfg.databaseURL) throw new Error(L('يلزم apiKey وdatabaseURL.', 'apiKey et databaseURL sont requis.'));
-            await Auth.createCloud(cfg, f.email.value.trim(), f.pw.value, f.existing.checked);
+            await Auth.createCloud(cfg, email, f.pw.value, f.existing.checked, s => { stepEl.textContent = stepText(s); });
           }
           window.DW.start();
-        } catch (x) { err.textContent = authError(x); btn.disabled = false; }
+        } catch (x) { stepEl.textContent = ''; err.textContent = authError(x); btn.disabled = false; btn.textContent = label; }
       };
     } else {
       app.innerHTML = shell(`<form id="loginForm"><h2 style="text-align:center">${L('الدخول', 'Connexion')}</h2>
@@ -2902,15 +2977,30 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
     if (c === 'auth/network-request-failed') return L('تعذّر الوصول إلى الخادم: تحقّق من الاتصال.', 'Serveur injoignable : vérifiez la connexion.');
     if (c === 'auth/unauthorized-domain') return L(`رفض Firebase هذا العنوان: أضف «${location.hostname}» في Firebase ← Authentication ← Settings ← Authorized domains ثم أعد المحاولة.`, `Firebase refuse cette adresse : ajoutez « ${location.hostname} » dans Firebase → Authentication → Settings → Authorized domains, puis réessayez.`);
     if (c === 'auth/operation-not-supported-in-this-environment') return L('الاتصال السحابي يتطلب فتح ديوان من عنوانه على الإنترنت (https)، لا من ملف على الجهاز.', 'La connexion en ligne exige d\'ouvrir DIWÂN depuis son adresse Internet (https), pas depuis un fichier de l\'appareil.');
-    if (c === 'auth/weak-password') return L('كلمة المرور ضعيفة.', 'Mot de passe trop faible.');
+    if (c === 'auth/weak-password') return L('رفض Firebase كلمة المرور لضعفها.', 'Firebase refuse ce mot de passe (trop faible).');
+    if (c === 'auth/invalid-email' || c === 'auth/missing-email') return L('أدخل بريداً إلكترونياً صحيحاً.', 'Saisissez une adresse e-mail valide.');
+    if (c === 'auth/user-disabled') return L('هذا الحساب معطّل في Firebase.', 'Ce compte est désactivé dans Firebase.');
+    if (c === 'diwan/signin-failed') return L('البريد أو كلمة المرور غير صحيحين. إن لم يكن لك حساب بعد فألغِ تحديد «لدي حساب مسبق».', 'Adresse ou mot de passe incorrect. Si vous n\'avez pas encore de compte, décochez « J\'ai déjà un compte ».');
+    if (c === 'diwan/exists-other-pw') return L('لهذا البريد حساب بكلمة مرور أخرى: أدخل كلمة المرور التي استعملتها أول مرة.', 'Cette adresse a déjà un compte avec un autre mot de passe : saisissez celui utilisé la première fois.');
+    if (c === 'diwan/timeout') return L(`لم يُجب الخادم في الوقت المحدد (${stepText(e.step) || e.step}). تحقّق من الاتصال ثم أعد المحاولة.`, `Le serveur n'a pas répondu à temps (${stepText(e.step) || e.step}). Vérifiez la connexion, puis réessayez.`);
+    if (c === 'diwan/sdk') return L('لم يُحمَّل Firebase كما ينبغي في هذا المتصفح. أعد تحميل الصفحة ثم أعد المحاولة.', 'Firebase s\'est mal chargé dans ce navigateur. Rechargez la page, puis réessayez.');
+    if (c === 'diwan/storage') {
+      const mb = n => (n / 1048576).toLocaleString(S.lang === 'ar' ? 'ar' : 'fr', { maximumFractionDigits: 1 });
+      const u = e.usage || { total: 0, others: 0 }, full = e.reason === 'QuotaExceededError';
+      const why = full ? L('مساحة التخزين ممتلئة', 'stockage plein') : e.reason === 'SecurityError' ? L('التخزين ممنوع في إعدادات المتصفح', 'stockage bloqué par les réglages du navigateur') : e.reason;
+      let m = L(`يرفض هذا المتصفح حفظ إعدادات ديوان (${why}).`, `Ce navigateur refuse d'enregistrer les réglages de DIWÂN (${why}).`);
+      if (u.others > 262144) m += ' ' + L(`يشغل هذا العنوان ${mb(u.total)} م.ب، منها ${mb(u.others)} م.ب لتطبيقات أخرى منشورة على العنوان نفسه.`, `Cette adresse occupe déjà ${mb(u.total)} Mo, dont ${mb(u.others)} Mo par d'autres applications publiées à la même adresse.`);
+      m += ' ' + (full ? L('حرّر مساحة في هذا المتصفح أو انشر ديوان على عنوان آخر.', 'Libérez de la place dans ce navigateur ou publiez DIWÂN à une autre adresse.') : L('اسمح بحفظ بيانات المواقع لهذا العنوان.', 'Autorisez l\'enregistrement des données de site pour cette adresse.'));
+      return m;
+    }
     if (c === 'diwan/owner') return L('هذا المشروع مملوك لحساب آخر.', 'Ce projet appartient déjà à un autre compte.');
     if (c === 'PERMISSION_DENIED' || /permission/i.test(e && e.message)) return L('رفضت قواعد قاعدة البيانات الكتابة؛ انسخ القواعد المقترحة إلى Firebase.', 'Les règles de la base refusent l\'accès : copiez les règles fournies dans Firebase.');
-    return (e && e.message) || String(e);
+    return L('خطأ تقني: ', 'Erreur technique : ') + ((e && e.message) || String(e));
   }
 
   window.DW = { S, L, esc, $, $$, dayKey, addDays, fmtDate, fmtNum, meterById, meterName, hash, applyPrefs, toast, modal, confirmBox, download, loadScript,
     unitChar, cellHTML, scanHTML, baytHTML, rich, diagBadge, symbolsRTL, explain, Stats, SRS, compareText, AI, engineContext, verseOfDay, keyboardHTML, bindKeyboard,
-    progressChart, authScreen, authError, parseFirebaseConfig, pages: {}, A, LIB, C, DB, Auth, Sync, LS, uid, on };
+    progressChart, authScreen, authError, parseFirebaseConfig, PW_MIN, EMAIL_RE, stepText, pages: {}, A, LIB, C, DB, Auth, Sync, LS, uid, on };
 })();
 
 </script>
@@ -4018,13 +4108,13 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
           <div class="field"><label>${L('حجم الشعر', 'Taille du texte poétique')}</label><input id="sSize" type="range" min="1.1" max="2.4" step="0.05" value="${D.S.poemSize}"></div>
           <div class="poem" style="font-size:var(--poem-size);text-align:center">قِفَا نَبْكِ مِنْ ذِكْرَى حَبِيبٍ وَمَنْزِلِ</div></div>
         <div class="card"><h3>${L('الأمان', 'Sécurité')}</h3><p class="muted">${setup.mode === 'cloud' ? L('حساب سحابي', 'Compte cloud') + ' · <span dir="ltr">' + esc(setup.email || '') + '</span>' : L('حساب محلي', 'Compte local')}</p>
-          <form id="sPw"><div class="field"><label>${L('كلمة المرور الحالية', 'Mot de passe actuel')}</label><input type="password" name="cur" autocomplete="current-password" required></div><div class="field"><label>${L('كلمة المرور الجديدة (12 حرفاً على الأقل)', 'Nouveau mot de passe (12 caractères min.)')}</label><input type="password" name="nw" autocomplete="new-password" minlength="12" required></div><div class="field"><label>${L('تأكيد', 'Confirmation')}</label><input type="password" name="nw2" autocomplete="new-password" required></div><button class="btn sm">${L('تغيير كلمة المرور', 'Changer le mot de passe')}</button></form>
+          <form id="sPw"><div class="field"><label>${L('كلمة المرور الحالية', 'Mot de passe actuel')}</label><input type="password" name="cur" autocomplete="current-password" required></div><div class="field"><label>${L(`كلمة المرور الجديدة (${D.PW_MIN} أحرف على الأقل)`, `Nouveau mot de passe (${D.PW_MIN} caractères min.)`)}</label><input type="password" name="nw" autocomplete="new-password" required></div><div class="field"><label>${L('تأكيد', 'Confirmation')}</label><input type="password" name="nw2" autocomplete="new-password" required></div><button class="btn sm">${L('تغيير كلمة المرور', 'Changer le mot de passe')}</button></form>
           <hr><div class="field"><label>${L('القفل التلقائي بعد (دقائق، 0 = معطل)', 'Verrouillage automatique après (minutes, 0 = désactivé)')}</label><input id="sLock" type="number" min="0" max="600" value="${LS.get('autoLock', 30)}"></div>
           <div class="row"><button class="btn ghost sm" id="sLockNow">${L('قفل الآن', 'Verrouiller')}</button><button class="btn danger sm" id="sLogout">${L('تسجيل الخروج', 'Se déconnecter')}</button></div></div>
         <div class="card"><h3>${L('المزامنة السحابية', 'Synchronisation cloud')}</h3>${setup.mode === 'cloud' ? `<p>${L('الحالة', 'État')} : <b>${esc(Sync.state)}</b> · ${L('بانتظار الإرسال', 'en attente')} : ${pending} · ${L('آخر مزامنة', 'dernière synchro')} : ${lastSync ? new Date(lastSync).toLocaleString() : '—'}</p><div class="row"><button class="btn sm" id="sSync">${L('زامن الآن', 'Synchroniser maintenant')}</button></div>
             <details style="margin-top:.6rem"><summary>${L('قواعد أمان Firebase Realtime Database (انسخها في وحدة التحكم)', 'Règles de sécurité Firebase Realtime Database (à coller dans la console)')}</summary><pre dir="ltr" style="white-space:pre-wrap;font-size:.8rem;background:var(--surface-2);padding:.6rem;border-radius:6px">${esc(D.DiwanRules)}</pre><button class="btn sm ghost" id="sCopyRules">${L('نسخ', 'Copier')}</button><p class="muted">${L('وفي Authentication ← Settings عطّل إنشاء الحسابات الجديدة إن أتيح ذلك.', 'Dans Authentication → Settings, désactivez la création de comptes si l\'option est proposée.')}</p></details>`
             : `<p class="muted">${L('الوضع المحلي: البيانات على هذا الجهاز وحده. اربطها بمشروع Firebase', 'Mode local : les données sont sur cet appareil seulement. Reliez-les au projet Firebase')} <b dir="ltr">${esc(window.DiwanStore.DEFAULT_FIREBASE.projectId)}</b> ${L('لتصبح متاحة على الإنترنت؛ تُرسل كل بياناتك الحالية.', 'pour les mettre en ligne ; toutes vos données actuelles seront envoyées.')}</p>
-            <form id="sCloud"><div class="field"><label>${L('البريد الإلكتروني', 'Adresse e-mail')}</label><input name="email" type="email" dir="ltr" autocomplete="username" required></div><div class="field"><label>${L('كلمة المرور الحالية (تصبح كلمة مرور الحساب السحابي)', 'Mot de passe actuel (il devient celui du compte en ligne)')}</label><input name="pw" type="password" autocomplete="current-password" required></div><label class="row" style="color:var(--text)"><input type="checkbox" name="existing" style="width:auto"> ${L('لدي حساب مسبق في هذا المشروع', 'J\'ai déjà un compte dans ce projet')}</label><button class="btn sm" style="margin-top:.5rem">${L('الانتقال إلى الوضع السحابي', 'Passer en ligne')}</button><p class="muted" id="sCloudErr" role="alert"></p></form>`}</div>
+            <form id="sCloud" novalidate><div class="field"><label>${L('البريد الإلكتروني', 'Adresse e-mail')}</label><input name="email" type="email" dir="ltr" autocomplete="username" required></div><div class="field"><label>${L('كلمة المرور الحالية (تصبح كلمة مرور الحساب السحابي)', 'Mot de passe actuel (il devient celui du compte en ligne)')}</label><input name="pw" type="password" autocomplete="current-password" required></div><label class="row" style="color:var(--text)"><input type="checkbox" name="existing" style="width:auto"> ${L('لدي حساب مسبق في هذا المشروع', 'J\'ai déjà un compte dans ce projet')}</label><button class="btn sm" style="margin-top:.5rem">${L('الانتقال إلى الوضع السحابي', 'Passer en ligne')}</button><p class="muted" id="sCloudErr" role="alert"></p></form>`}</div>
         <div class="card"><h3>${L('الذكاء الاصطناعي', 'Intelligence artificielle')}</h3><p class="muted">${L('يُحفظ المفتاح على هذا الجهاز فقط ولا يُزامَن.', 'La clé reste sur cet appareil et n\'est pas synchronisée.')}</p>
           <div class="field"><label>${L('المزوّد', 'Fournisseur')}</label><select id="aiProv"><option value="anthropic" ${ai.provider === 'anthropic' ? 'selected' : ''}>Anthropic (Claude)</option><option value="openai" ${ai.provider === 'openai' ? 'selected' : ''}>${L('متوافق مع OpenAI', 'Compatible OpenAI')}</option></select></div>
           <div class="field"><label>${L('النموذج', 'Modèle')}</label><input id="aiModel" dir="ltr" value="${esc(ai.model)}"></div>
@@ -4043,12 +4133,15 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
       $('#sLock', root).onchange = e => LS.set('autoLock', Math.max(0, +e.target.value || 0));
       $('#sLockNow', root).onclick = () => Auth.lock();
       $('#sLogout', root).onclick = async () => { if (await confirmBox(L('تسجيل الخروج؟ تبقى بياناتك محفوظة على هذا الجهاز.', 'Se déconnecter ? Vos données restent sur cet appareil.'))) Auth.logout(); };
-      $('#sPw', root).onsubmit = async e => { e.preventDefault(); const f = e.target; if (f.nw.value.length < 12) return toast(L('كلمة المرور قصيرة.', 'Mot de passe trop court.'), true); if (f.nw.value !== f.nw2.value) return toast(L('غير متطابقتين.', 'Les mots de passe diffèrent.'), true); try { await Auth.changePassword(f.cur.value, f.nw.value); f.reset(); toast(L('تغيّرت كلمة المرور.', 'Mot de passe modifié.')); } catch (x) { toast(D.authError(x), true); } };
+      $('#sPw', root).onsubmit = async e => { e.preventDefault(); const f = e.target; if (f.nw.value.length < D.PW_MIN) return toast(L(`كلمة المرور قصيرة: ${D.PW_MIN} أحرف على الأقل.`, `Mot de passe trop court : ${D.PW_MIN} caractères minimum.`), true); if (f.nw.value !== f.nw2.value) return toast(L('غير متطابقتين.', 'Les mots de passe diffèrent.'), true); try { await Auth.changePassword(f.cur.value, f.nw.value); f.reset(); toast(L('تغيّرت كلمة المرور.', 'Mot de passe modifié.')); } catch (x) { toast(D.authError(x), true); } };
       const ss = $('#sSync', root); if (ss) ss.onclick = async () => { await Sync.run(); D.rerender(); };
       const sc = $('#sCloud', root);
       if (sc) sc.onsubmit = async e => {
-        e.preventDefault(); const f = e.target; const btn = $('button', f); btn.disabled = true; $('#sCloudErr', root).textContent = L('جارٍ الربط والإرسال…', 'Connexion et envoi en cours…');
-        try { const n = await Auth.migrateToCloud(f.email.value.trim(), f.pw.value, f.existing.checked); toast(L(`أصبح ديوان متصلاً؛ أُرسل ${n} سجلاً.`, `DIWÂN est en ligne : ${n} enregistrement(s) envoyé(s).`)); D.renderShell(); location.hash = '#/settings'; }
+        e.preventDefault(); const f = e.target; const out = $('#sCloudErr', root);
+        if (!D.EMAIL_RE.test(f.email.value.trim())) { out.textContent = L('أدخل بريداً إلكترونياً صحيحاً.', 'Saisissez une adresse e-mail valide.'); return; }
+        if (!f.pw.value) { out.textContent = L('أدخل كلمة المرور الحالية.', 'Saisissez votre mot de passe actuel.'); return; }
+        const btn = $('button', f); btn.disabled = true; out.textContent = L('جارٍ الربط والإرسال…', 'Connexion et envoi en cours…');
+        try { const n = await Auth.migrateToCloud(f.email.value.trim(), f.pw.value, f.existing.checked, s => { out.textContent = D.stepText(s); }); toast(L(`أصبح ديوان متصلاً؛ أُرسل ${n} سجلاً.`, `DIWÂN est en ligne : ${n} enregistrement(s) envoyé(s).`)); D.renderShell(); location.hash = '#/settings'; }
         catch (x) { $('#sCloudErr', root).textContent = D.authError(x); btn.disabled = false; }
       };
       const cr = $('#sCopyRules', root); if (cr) cr.onclick = () => { navigator.clipboard.writeText(D.DiwanRules).then(() => toast(L('نُسخت.', 'Copié.'))); };
