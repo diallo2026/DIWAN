@@ -2861,6 +2861,7 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
         const btn = $('button.btn', f); btn.disabled = true;
         try {
           if (mode === 'local') await Auth.createLocal(f.pw.value);
+          else if (location.protocol === 'file:') throw Object.assign(new Error('file'), { code: 'auth/operation-not-supported-in-this-environment' });
           else {
             let cfg; try { cfg = parseFirebaseConfig(f.cfg.value); } catch (x) { throw new Error(L('إعدادات Firebase غير صالحة.', 'Configuration Firebase illisible.')); }
             if (!cfg.apiKey || !cfg.databaseURL) throw new Error(L('يلزم apiKey وdatabaseURL.', 'apiKey et databaseURL sont requis.'));
@@ -2896,10 +2897,11 @@ canvas.pdfpage { max-width: 100%; border: 1px solid var(--line); border-radius: 
     if (c === 'diwan/bad-password' || c === 'auth/wrong-password' || c === 'auth/invalid-credential' || c === 'auth/invalid-login-credentials') return L('كلمة المرور غير صحيحة.', 'Mot de passe incorrect.');
     if (c === 'auth/too-many-requests') return L('محاولات كثيرة؛ انتظر قليلاً.', 'Trop de tentatives : patientez.');
     if (c === 'auth/email-already-in-use') return L('البريد مستعمل؛ اختر «لدي حساب مسبق».', 'Adresse déjà utilisée : cochez « J\'ai déjà un compte ».');
-    if (c === 'auth/operation-not-allowed') return L('فعّل تسجيل الدخول بالبريد وكلمة المرور في Firebase.', 'Activez la connexion e-mail/mot de passe dans Firebase.');
+    if (c === 'auth/operation-not-allowed') return L('فعّل في Firebase ← Authentication ← Sign-in method خيار «Email/Password».', 'Activez dans Firebase → Authentication → Sign-in method le fournisseur « Adresse e-mail/Mot de passe ».');
     if (/^load https:\/\/www\.gstatic\.com/.test(e && e.message)) return L('تعذّر تحميل Firebase: تحقّق من الاتصال بالإنترنت ثم أعد المحاولة.', 'Impossible de charger Firebase : vérifiez la connexion Internet, puis réessayez.');
     if (c === 'auth/network-request-failed') return L('تعذّر الوصول إلى الخادم: تحقّق من الاتصال.', 'Serveur injoignable : vérifiez la connexion.');
-    if (c === 'auth/unauthorized-domain') return L('هذا النطاق غير مأذون في Firebase: أضفه في Authentication ← Settings ← Authorized domains.', 'Domaine non autorisé : ajoutez-le dans Firebase → Authentication → Settings → Authorized domains.');
+    if (c === 'auth/unauthorized-domain') return L(`رفض Firebase هذا العنوان: أضف «${location.hostname}» في Firebase ← Authentication ← Settings ← Authorized domains ثم أعد المحاولة.`, `Firebase refuse cette adresse : ajoutez « ${location.hostname} » dans Firebase → Authentication → Settings → Authorized domains, puis réessayez.`);
+    if (c === 'auth/operation-not-supported-in-this-environment') return L('الاتصال السحابي يتطلب فتح ديوان من عنوانه على الإنترنت (https)، لا من ملف على الجهاز.', 'La connexion en ligne exige d\'ouvrir DIWÂN depuis son adresse Internet (https), pas depuis un fichier de l\'appareil.');
     if (c === 'auth/weak-password') return L('كلمة المرور ضعيفة.', 'Mot de passe trop faible.');
     if (c === 'diwan/owner') return L('هذا المشروع مملوك لحساب آخر.', 'Ce projet appartient déjà à un autre compte.');
     if (c === 'PERMISSION_DENIED' || /permission/i.test(e && e.message)) return L('رفضت قواعد قاعدة البيانات الكتابة؛ انسخ القواعد المقترحة إلى Firebase.', 'Les règles de la base refusent l\'accès : copiez les règles fournies dans Firebase.');
